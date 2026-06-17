@@ -2822,81 +2822,100 @@ if (Agent.debug_mode)
                         break;
         
                     // Check if message starts with "screen_capture$" - if so, treat as binary
-                    string header = Encoding.UTF8.GetString(buffer, 0, Math.Min(bytesRead, 100));
-        
+                    string header = Encoding.UTF8.GetString(buffer, 0, Math.Min(bytesRead, 200));
+
                     if (header.StartsWith("screen_capture$"))
                     {
-                        // Binary message: screen_capture$response_id$[binary data]
+                        // Binary message format: screen_capture$response_id$data_length$[binary JPEG]
                         int firstDollar = header.IndexOf('$');
-                        int secondDollar = header.IndexOf('$', firstDollar + 1);
-        
-                        if (secondDollar > firstDollar)
+                        int secondDollar = firstDollar >= 0 ? header.IndexOf('$', firstDollar + 1) : -1;
+                        int thirdDollar = secondDollar >= 0 ? header.IndexOf('$', secondDollar + 1) : -1;
+
+                        if (secondDollar > firstDollar && thirdDollar > secondDollar)
                         {
                             string responseId = header.Substring(firstDollar + 1, secondDollar - firstDollar - 1);
-        
-                            // Calculate where binary data starts
-                            string headerPart = $"screen_capture${responseId}$";
-                            int headerBytes = Encoding.UTF8.GetByteCount(headerPart);
-        
-                            // Only log if debug mode is enabled
+                            string dataLengthStr = header.Substring(secondDollar + 1, thirdDollar - secondDollar - 1);
+
+                            // Header ends after the third $ — everything beyond is raw JPEG bytes
+                            int headerBytes = Encoding.UTF8.GetByteCount(header.Substring(0, thirdDollar + 1));
+
                             if (Agent.debug_mode)
                             {
                                 Logging.DebugLazy("HandleClientMessages", "Binary message detected",
-                                    () => $"ResponseID: {responseId}, HeaderBytes: {headerBytes}");
+                                    () => $"ResponseID: {responseId}, HeaderBytes: {headerBytes}, DataLength: {dataLengthStr}");
                             }
-        
-                            // Collect binary data from initial buffer
-                            List<byte> binaryData = new List<byte>();
-                            if (bytesRead > headerBytes)
-                            {
-                                binaryData.AddRange(buffer.Skip(headerBytes).Take(bytesRead - headerBytes));
-                            }
-        
-                            // Read remaining data (if any)
-                            while (true)
-                            {
-                                bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
-                                if (bytesRead == 0)
-                                    break;
-        
-                                binaryData.AddRange(buffer.Take(bytesRead));
-        
-                                if (bytesRead < buffer.Length)
-                                    break;
-                            }
-        
-                            // Validate JPEG header
-                            bool isValidJpeg = binaryData.Count >= 2 && binaryData[0] == 0xFF && binaryData[1] == 0xD8;
-        
-                            // Only log in debug mode - this is called VERY frequently
-                            if (Agent.debug_mode)
-                            {
-                                Logging.DebugLazy("HandleClientMessages", "Binary data collected",
-                                    () => $"Size: {binaryData.Count} bytes, Valid JPEG: {isValidJpeg}");
-                                
-                                if (binaryData.Count >= 20)
-                                {
-                                    Logging.DebugLazy("HandleClientMessages", "First 20 bytes", 
-                                        () => string.Join(" ", binaryData.Take(20).Select(b => $"0x{b:X2}")));
-                                }
-                            }
-        
-                            if (!isValidJpeg && Agent.debug_mode)
-                            {
-                                Logging.ErrorLazy("HandleClientMessages", "Invalid JPEG data received!",
-                                    () => $"First bytes: 0x{binaryData[0]:X2} 0x{binaryData[1]:X2}, Username: {username}");
-                            }
-        
-                            // Send binary data directly to server
-                            try
-                            {
-                                await Remote_Control_Send_Screen(responseId, binaryData.ToArray());
-                            }
-                            catch (Exception ex)
-                            {
-if (Agent.debug_mode)
-    Logging.ErrorLazy("HandleClientMessages", "Failed to send binary data to server", () => ex.ToString());
 
+                            if (!int.TryParse(dataLengthStr, out int expectedDataLength) || expectedDataLength <= 0)
+                            {
+                                if (Agent.debug_mode)
+                                    Logging.ErrorLazy("HandleClientMessages", "Invalid data length in header",
+                                        () => $"dataLengthStr: {dataLengthStr}");
+                            }
+                            else
+                            {
+                                // Pre-allocate exact array — no List<byte> or AddRange overhead
+                                byte[] binaryData = new byte[expectedDataLength];
+                                int bytesCollected = 0;
+
+                                // Copy payload bytes already in the initial read
+                                int dataInFirstRead = Math.Min(bytesRead - headerBytes, expectedDataLength);
+                                if (dataInFirstRead > 0)
+                                {
+                                    Buffer.BlockCopy(buffer, headerBytes, binaryData, 0, dataInFirstRead);
+                                    bytesCollected = dataInFirstRead;
+                                }
+
+                                // Read any remaining bytes until we have the full frame
+                                while (bytesCollected < expectedDataLength)
+                                {
+                                    int toRead = Math.Min(buffer.Length, expectedDataLength - bytesCollected);
+                                    int read = await stream.ReadAsync(buffer, 0, toRead, cancellationToken);
+                                    if (read == 0) break;
+                                    Buffer.BlockCopy(buffer, 0, binaryData, bytesCollected, read);
+                                    bytesCollected += read;
+                                }
+
+                                // Validate JPEG signature
+                                bool isValidJpeg = bytesCollected >= 2 && binaryData[0] == 0xFF && binaryData[1] == 0xD8;
+
+                                if (Agent.debug_mode)
+                                {
+                                    Logging.DebugLazy("HandleClientMessages", "Binary data collected",
+                                        () => $"Expected: {expectedDataLength}, Received: {bytesCollected}, Valid JPEG: {isValidJpeg}");
+                                }
+
+                                if (!isValidJpeg)
+                                {
+                                    if (Agent.debug_mode)
+                                        Logging.ErrorLazy("HandleClientMessages", "Invalid JPEG data received!",
+                                            () => $"First bytes: 0x{binaryData[0]:X2} 0x{binaryData[1]:X2}, Username: {username}");
+                                }
+                                else
+                                {
+                                    // Trim to actual received bytes in the unlikely case of a short read
+                                    byte[] frameToSend = bytesCollected == expectedDataLength
+                                        ? binaryData
+                                        : binaryData[..bytesCollected];
+
+                                    // Fast path: send directly via the existing SignalR connection.
+                                    // Falls back to HTTP POST when the connection is temporarily unavailable.
+                                    try
+                                    {
+                                        if (remote_server_client?.State == HubConnectionState.Connected)
+                                        {
+                                            await remote_server_client.SendAsync("ReceiveScreenCapture", responseId, frameToSend);
+                                        }
+                                        else
+                                        {
+                                            await Remote_Control_Send_Screen(responseId, frameToSend);
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        if (Agent.debug_mode)
+                                            Logging.ErrorLazy("HandleClientMessages", "Failed to send binary data to server", () => ex.ToString());
+                                    }
+                                }
                             }
                         }
                     }

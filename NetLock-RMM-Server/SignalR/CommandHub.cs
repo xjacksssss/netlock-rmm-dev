@@ -445,6 +445,39 @@ namespace NetLock_RMM_Server.SignalR
             }
         }
 
+        // Receive a binary screen capture from an agent and relay it to the waiting admin over SignalR.
+        // This bypasses the HTTP POST endpoint, eliminating per-frame TCP setup and device re-authentication.
+        public async Task ReceiveScreenCapture(string responseId, byte[] screenshotBytes)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(responseId) || screenshotBytes == null || screenshotBytes.Length < 2)
+                    return;
+
+                string admin_identity_info_json = CommandHubSingleton.Instance.GetAdminIdentity(responseId);
+                if (string.IsNullOrEmpty(admin_identity_info_json))
+                    return;
+
+                string admin_client_id;
+                using (JsonDocument document = JsonDocument.Parse(admin_identity_info_json))
+                {
+                    admin_client_id = document.RootElement.GetProperty("admin_client_id").GetString();
+                }
+
+                if (string.IsNullOrEmpty(admin_client_id))
+                    return;
+
+                await Clients.Client(admin_client_id)
+                    .SendAsync("ReceiveClientResponseRemoteControlScreenCapture", screenshotBytes);
+
+                CommandHubSingleton.Instance.RemoveAdminCommand(responseId);
+            }
+            catch (Exception ex)
+            {
+                Logging.Handler.Error("SignalR CommandHub", "ReceiveScreenCapture", ex.ToString());
+            }
+        }
+
         // Receive response from client and send it back to the admin client
         public async Task ReceiveClientResponse(string responseId, string response, bool persistent)
         {

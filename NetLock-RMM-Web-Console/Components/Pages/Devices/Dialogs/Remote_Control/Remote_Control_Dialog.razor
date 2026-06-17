@@ -1427,57 +1427,16 @@
                     {
                         // Update last response time
                         lastResponseTime = DateTime.Now;
-                        // Debug: Check first bytes
-                        if (Web_Console.loggingEnabled && imageBytes.Length > 20)
-                        {
-                            string firstBytes = string.Join(" ", imageBytes.Take(20).Select(b => $"0x{b:X2}"));
-                            Logging.Handler.Debug("ReceiveClientResponseRemoteControlScreenCapture", "First 20 bytes", firstBytes);
-                        }
 
-                        // Check whether the data has a header and remove it
-                        int jpegStartIndex = -1;
-                        for (int i = 0; i < Math.Min(imageBytes.Length - 1, 20); i++)
+                        // Validate JPEG signature — frames now arrive clean from the agent
+                        if (imageBytes.Length < 2 || imageBytes[0] != 0xFF || imageBytes[1] != 0xD8)
                         {
-                            // JPEG always starts with 0xFF 0xD8
-                            if (imageBytes[i] == 0xFF && imageBytes[i + 1] == 0xD8)
-                            {
-                                jpegStartIndex = i;
-                                break;
-                            }
-                        }
-
-                        byte[] actualImageBytes;
-                        if (jpegStartIndex > 0)
-                        {
-                            // Header found - remove it
-
-                            actualImageBytes = new byte[imageBytes.Length - jpegStartIndex];
-                            Array.Copy(imageBytes, jpegStartIndex, actualImageBytes, 0, actualImageBytes.Length);
-                        }
-                        else if (jpegStartIndex == 0)
-                        {
-                            // No header, already valid JPEG
-                            actualImageBytes = imageBytes;
-                        }
-                        else
-                        {
-                            // No JPEG marker found
-
                             rendered = false;
                             return;
                         }
-
-                        // Final check of JPEG validity
-                        if (actualImageBytes.Length < 2 || actualImageBytes[0] != 0xFF || actualImageBytes[1] != 0xD8)
-                        {
-
-                            rendered = false;
-                            return;
-                        }
-
 
                         // Update the image source
-                        await JSRuntime.InvokeVoidAsync("updateImageBlob", actualImageBytes);
+                        await JSRuntime.InvokeVoidAsync("updateImageBlob", imageBytes);
 
                         // Check if recording is enabled
                         if (recordSession || recordSessionForce)
@@ -1486,13 +1445,13 @@
                                 Directory.CreateDirectory(recordSessionIdDir);
 
                             if (recordSessionCounter % 2 == 0)
-                                File.WriteAllBytes(Path.Combine(recordSessionIdDir, $"{recordSessionCounter}.png"), actualImageBytes);
+                                File.WriteAllBytes(Path.Combine(recordSessionIdDir, $"{recordSessionCounter}.png"), imageBytes);
 
                             recordSessionCounter++;
                         }
                         
                         // Check for empty image
-                        if (actualImageBytes.Length < 1000) // Adjust according to minimal image size
+                        if (imageBytes.Length < 1000) // Adjust according to minimal image size
                         {
                             rendered = false;
                             remoteScreenFetchTries++;
