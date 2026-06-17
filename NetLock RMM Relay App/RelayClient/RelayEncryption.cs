@@ -4,146 +4,121 @@ using System.Security.Cryptography;
 namespace NetLock_RMM_Relay_App.RelayClient
 {
     /// <summary>
-    /// OPTIMIZED end-to-end encryption for Relay App
-    /// 
-    /// Uses session-key based encryption for MAXIMUM performance:
-    /// 1. Once at startup: Generate AES-256 session key
-    /// 2. All data: Encrypt with AES-256-GCM (1000x faster than RSA!)
-    /// 
-    /// Performance improvement: ~1000x faster than hybrid RSA per packet!
-    /// Format: [Nonce:12][Tag:16][Ciphertext]
+    /// End-to-end encryption for Relay App (admin side).
+    /// Generates the AES-256 session key, encrypts it with the agent's RSA public key,
+    /// and uses AES-256-GCM for all data.
     /// </summary>
     public class RelayEncryption : IDisposable
     {
-        private readonly RSA _adminPrivateKey;   // Admin private key (for decryption) (currently unused)
-        private readonly RSA _agentPublicKey;    // Agent public key (for encryption)
-        
-        // AES session key (generated once, NOT per packet!)
-        private byte[] _sessionKey;
-        private bool _sessionKeyEstablished = false;
+        private readonly RSA _adminPrivateKey;
+        private readonly RSA _agentPublicKey;
 
-        /// <summary>
-        /// Constructor for E2EE Relay Encryption (Admin Side)
-        /// </summary>
-        /// <param name="adminPrivateKey">Admin RSA private key</param>
-        /// <param name="agentPublicKey">Agent public key</param>
+        private byte[] _sessionKey;
+
+        // Cached AesGcm instances created once at construction.
+        // Two separate instances required because AesGcm is not thread-safe and
+        // the encrypt and decrypt loops run as concurrent Tasks.
+        private readonly AesGcm _encryptAesGcm;
+        private readonly AesGcm _decryptAesGcm;
+
         public RelayEncryption(RSA adminPrivateKey, RSA agentPublicKey)
         {
             _adminPrivateKey = adminPrivateKey ?? throw new ArgumentNullException(nameof(adminPrivateKey));
             _agentPublicKey = agentPublicKey ?? throw new ArgumentNullException(nameof(agentPublicKey));
-            
-            // Generate AES-256 session key ONCE
-            _sessionKey = new byte[32]; // 256 bits
-            using (var rng = RandomNumberGenerator.Create())
-            {
-                rng.GetBytes(_sessionKey);
-            }
-            _sessionKeyEstablished = true;
-            
+
+            // Generate AES-256 session key once
+            _sessionKey = new byte[32];
+            RandomNumberGenerator.Fill(_sessionKey);
+
+            _encryptAesGcm = new AesGcm(_sessionKey, AesGcm.TagByteSizes.MaxSize);
+            _decryptAesGcm = new AesGcm(_sessionKey, AesGcm.TagByteSizes.MaxSize);
+
             Console.WriteLine("[RELAY APP E2EE] Session Key established (AES-256-GCM)");
         }
 
         /// <summary>
-        /// Exports session key encrypted with RSA for agent
-        /// Admin sends this with the first packet!
+        /// Exports the session key encrypted with the agent's RSA public key.
+        /// Admin sends this as the very first packet.
         /// </summary>
         public byte[] ExportEncryptedSessionKey()
         {
-            if (!_sessionKeyEstablished)
-                throw new InvalidOperationException("Session key not established");
-            
-            // Encrypt session key with agent public key
             return _agentPublicKey.Encrypt(_sessionKey, RSAEncryptionPadding.OaepSHA256);
         }
 
         /// <summary>
-        /// Encrypts data with AES-256-GCM
-        /// Format: [Nonce:12][Tag:16][Ciphertext]
+        /// Encrypts plaintext and returns [length:4][nonce:12][tag:16][ciphertext:N] as a single
+        /// allocation so callers can send it with one WriteAsync call (avoids split TCP packets).
         /// </summary>
-        public byte[] Encrypt(byte[] plaintext)
+        public byte[] EncryptWithLengthPrefix(ReadOnlySpan<byte> plaintext)
         {
-            if (plaintext == null || plaintext.Length == 0)
-                throw new ArgumentException("Plaintext cannot be null or empty", nameof(plaintext));
+            if (plaintext.IsEmpty)
+                throw new ArgumentException("Plaintext cannot be empty", nameof(plaintext));
 
-            if (!_sessionKeyEstablished)
-                throw new InvalidOperationException("Session key not established");
+            const int NonceSize = 12;
+            const int TagSize = 16;
+            int encLen = NonceSize + TagSize + plaintext.Length;
+            byte[] result = new byte[4 + encLen];
+            Span<byte> span = result;
 
-            using (var aesGcm = new AesGcm(_sessionKey, AesGcm.TagByteSizes.MaxSize))
-            {
-                // Generate nonce (12 bytes for GCM)
-                byte[] nonce = new byte[AesGcm.NonceByteSizes.MaxSize]; // 12 bytes
-                RandomNumberGenerator.Fill(nonce);
-                
-                // Encrypt
-                byte[] ciphertext = new byte[plaintext.Length];
-                byte[] tag = new byte[AesGcm.TagByteSizes.MaxSize]; // 16 bytes
-                
-                aesGcm.Encrypt(nonce, plaintext, ciphertext, tag);
-                
-                // Combine: [Nonce:12][Tag:16][Ciphertext]
-                byte[] result = new byte[nonce.Length + tag.Length + ciphertext.Length];
-                Buffer.BlockCopy(nonce, 0, result, 0, nonce.Length);
-                Buffer.BlockCopy(tag, 0, result, nonce.Length, tag.Length);
-                Buffer.BlockCopy(ciphertext, 0, result, nonce.Length + tag.Length, ciphertext.Length);
-                
-                return result;
-            }
+            // Little-endian length prefix
+            span[0] = (byte)encLen;
+            span[1] = (byte)(encLen >> 8);
+            span[2] = (byte)(encLen >> 16);
+            span[3] = (byte)(encLen >> 24);
+
+            // Random nonce at offset 4
+            RandomNumberGenerator.Fill(span.Slice(4, NonceSize));
+
+            // Encrypt in-place: layout [4..15]=nonce, [16..31]=tag, [32..]=ciphertext
+            _encryptAesGcm.Encrypt(
+                nonce: span.Slice(4, NonceSize),
+                plaintext: plaintext,
+                ciphertext: span.Slice(4 + NonceSize + TagSize),
+                tag: span.Slice(4 + NonceSize, TagSize)
+            );
+
+            return result;
         }
 
         /// <summary>
-        /// Decrypts data with AES-256-GCM
+        /// Decrypts a packet in the format [nonce:12][tag:16][ciphertext:N].
         /// </summary>
         public byte[] Decrypt(byte[] encrypted)
         {
-            if (encrypted == null || encrypted.Length < 28) // Min: 12 (nonce) + 16 (tag) + data
+            if (encrypted == null || encrypted.Length < 28)
                 throw new ArgumentException("Invalid encrypted data", nameof(encrypted));
 
-            if (!_sessionKeyEstablished)
-                throw new InvalidOperationException("Session key not established");
+            const int NonceSize = 12;
+            const int TagSize = 16;
+            ReadOnlySpan<byte> span = encrypted;
 
-            using (var aesGcm = new AesGcm(_sessionKey, AesGcm.TagByteSizes.MaxSize))
-            {
-                // Parse: [Nonce:12][Tag:16][Ciphertext]
-                int offset = 0;
-                
-                byte[] nonce = new byte[AesGcm.NonceByteSizes.MaxSize]; // 12 bytes
-                Buffer.BlockCopy(encrypted, offset, nonce, 0, nonce.Length);
-                offset += nonce.Length;
-                
-                byte[] tag = new byte[AesGcm.TagByteSizes.MaxSize]; // 16 bytes
-                Buffer.BlockCopy(encrypted, offset, tag, 0, tag.Length);
-                offset += tag.Length;
-                
-                byte[] ciphertext = new byte[encrypted.Length - offset];
-                Buffer.BlockCopy(encrypted, offset, ciphertext, 0, ciphertext.Length);
-                
-                // Decrypt
-                byte[] plaintext = new byte[ciphertext.Length];
-                aesGcm.Decrypt(nonce, ciphertext, tag, plaintext);
-                
-                return plaintext;
-            }
+            byte[] plaintext = new byte[encrypted.Length - NonceSize - TagSize];
+            _decryptAesGcm.Decrypt(
+                nonce: span.Slice(0, NonceSize),
+                ciphertext: span.Slice(NonceSize + TagSize),
+                tag: span.Slice(NonceSize, TagSize),
+                plaintext: plaintext
+            );
+            return plaintext;
         }
 
         public void Dispose()
         {
-            // Clear session key from memory (security)
             if (_sessionKey != null && _sessionKey.Length > 0)
             {
                 Array.Clear(_sessionKey, 0, _sessionKey.Length);
                 _sessionKey = Array.Empty<byte>();
             }
+            _encryptAesGcm?.Dispose();
+            _decryptAesGcm?.Dispose();
         }
     }
-    
+
     /// <summary>
     /// Helper class for RSA keypair generation and server verification
     /// </summary>
     public static class RelayKeyGenerator
     {
-        /// <summary>
-        /// Generates a new RSA-4096 keypair for admin
-        /// </summary>
         public static (RSA rsa, string publicKeyPem) GenerateKeyPair()
         {
             RSA rsa = RSA.Create(4096);
@@ -151,9 +126,6 @@ namespace NetLock_RMM_Relay_App.RelayClient
             return (rsa, publicKeyPem);
         }
 
-        /// <summary>
-        /// Imports a public key from PEM string
-        /// </summary>
         public static RSA ImportPublicKey(string publicKeyPem)
         {
             RSA rsa = RSA.Create();
@@ -161,21 +133,14 @@ namespace NetLock_RMM_Relay_App.RelayClient
             return rsa;
         }
 
-        /// <summary>
-        /// Calculates SHA256 fingerprint of a public key
-        /// </summary>
         public static string CalculateFingerprint(string publicKeyPem)
         {
             using var sha256 = SHA256.Create();
             byte[] publicKeyBytes = System.Text.Encoding.UTF8.GetBytes(publicKeyPem);
             byte[] hashBytes = sha256.ComputeHash(publicKeyBytes);
-            
             return $"SHA256:{BitConverter.ToString(hashBytes).Replace("-", ":")}";
         }
 
-        /// <summary>
-        /// Verifies server public key fingerprint (TOFU - Trust On First Use)
-        /// </summary>
         public static bool VerifyServerFingerprint(string publicKeyPem, string expectedFingerprint)
         {
             string calculatedFingerprint = CalculateFingerprint(publicKeyPem);

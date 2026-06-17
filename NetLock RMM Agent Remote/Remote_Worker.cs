@@ -3979,68 +3979,24 @@ if (Agent.debug_mode)
             {
                 if (encrypt)
                 {
-                    // IMPORTANT: Wait until session key is established (received from decrypt stream)
+                    // Wait (without polling) until the decrypt direction has imported the session key
                     if (!encryption.IsSessionKeyEstablished())
                     {
-                        // Wait max 30 seconds for session key (increased from 10s for slow networks)
-                        Console.WriteLine($"[RELAY E2EE] {direction}: Waiting for Session-Key to be established...");
-                        Console.WriteLine($"[RELAY E2EE] {direction}: This key must be sent by the Admin/Backend first");
-                        
-                        for (int i = 0; i < 300; i++) // 300 * 100ms = 30 seconds
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                Console.WriteLine($"[RELAY E2EE] {direction}: Cancelled while waiting for Session-Key");
-                                return totalBytes;
-                            }
-                            
-                            await Task.Delay(100, cancellationToken);
-                            
-                            if (encryption.IsSessionKeyEstablished())
-                            {
-                                Console.WriteLine($"[RELAY E2EE] {direction}: Session-Key established after {i * 100}ms");
-                                break;
-                            }
-                            
-                            // Log every 5 seconds
-                            if (i > 0 && i % 50 == 0)
-                            {
-                                Console.WriteLine($"[RELAY E2EE] {direction}: Still waiting... ({i * 100}ms elapsed)");
-                            }
-                        }
-                        
-                        if (!encryption.IsSessionKeyEstablished())
-                        {
-                            Console.WriteLine($"[RELAY E2EE] {direction}: Session-Key not established after 30 seconds - aborting");
-                            Console.WriteLine($"[RELAY E2EE] {direction}: This indicates the Admin/Backend is not sending the Session-Key");
-                            Console.WriteLine($"[RELAY E2EE] {direction}: Possible causes:");
-                            Console.WriteLine($"[RELAY E2EE] {direction}:   1. Admin disconnected before sending Session-Key");
-                            Console.WriteLine($"[RELAY E2EE] {direction}:   2. Backend/Relay not forwarding Session-Key to Agent");
-                            Console.WriteLine($"[RELAY E2EE] {direction}:   3. Network connectivity issues");
-                            throw new TimeoutException("Session-Key not established after 30 seconds");
-                        }
+                        if (Agent.debug_mode)
+                            Logging.Debug("Service.RelayDataWithLengthPrefixAsync", direction, "Waiting for session key from admin");
+                        await encryption.WaitForSessionKeyAsync(cancellationToken);
                     }
-                    
-                    // Local -> Relay: Read plaintext, encrypt, send with length-prefix
+
+                    // Local -> Relay: Read plaintext, encrypt, send as single write
                     int bytesRead = await source.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
                     if (bytesRead == 0) break;
-                    
-                    byte[] plaintext = new byte[bytesRead];
-                    Buffer.BlockCopy(buffer, 0, plaintext, 0, bytesRead);
-                    
-                    // Encrypt
-                    byte[] ciphertext = encryption.Encrypt(plaintext);
-                    
-                    // Send length-prefix + ciphertext
-                    byte[] lengthBytes = BitConverter.GetBytes(ciphertext.Length);
-                    await destination.WriteAsync(lengthBytes, 0, 4, cancellationToken);
-                    await destination.WriteAsync(ciphertext, 0, ciphertext.Length, cancellationToken);
+
+                    // Returns [length:4][nonce:12][tag:16][ciphertext:N] — one allocation, one TCP packet
+                    byte[] packet = encryption.EncryptWithLengthPrefix(buffer.AsSpan(0, bytesRead));
+                    await destination.WriteAsync(packet, 0, packet.Length, cancellationToken);
                     await destination.FlushAsync(cancellationToken);
-                    
+
                     totalBytes += bytesRead;
-                    
-                    //if (totalBytes % 102400 < 65536)
-                      //  Console.WriteLine($"[RELAY] {direction}: {totalBytes / 1024} KB transferred");
                 }
                 else
                 {

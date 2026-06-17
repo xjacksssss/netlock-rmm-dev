@@ -181,12 +181,15 @@ namespace NetLock_RMM_Server.Relay
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     var client = await _mainListener.AcceptTcpClientAsync();
+                    client.NoDelay = true;             // Disable Nagle for low-latency relay
+                    client.ReceiveBufferSize = 131072; // 128 KB
+                    client.SendBufferSize = 131072;    // 128 KB
                     var remoteEndpoint = (IPEndPoint)client.Client.RemoteEndPoint;
 
                     Logging.Handler.Debug("RelayServer", "HandleIncomingConnections", $"New connection from {remoteEndpoint?.Address}");
 
                     // Start handler for this connection (with TLS wrapping if enabled)
-                    _ = Task.Run(async () => await HandleClientConnection(client, cancellationToken), 
+                    _ = Task.Run(async () => await HandleClientConnection(client, cancellationToken),
                         cancellationToken);
                 }
             }
@@ -1354,15 +1357,17 @@ namespace NetLock_RMM_Server.Relay
         /// <summary>
         /// Forwards data between two streams
         /// </summary>
-        private async Task RelayStreamAsync(Stream source, Stream destination, 
+        private async Task RelayStreamAsync(Stream source, Stream destination,
             string direction, CancellationToken cancellationToken)
         {
             try
             {
-                byte[] buffer = new byte[8192];
+                // 128 KB buffer — matches the E2EE packet sizes (up to ~65 KB + overhead)
+                // so a single read+write covers a full packet rather than splitting it into many small chunks
+                byte[] buffer = new byte[131072];
                 int bytesRead;
 
-                while (!cancellationToken.IsCancellationRequested && 
+                while (!cancellationToken.IsCancellationRequested &&
                        (bytesRead = await source.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
                 {
                     await destination.WriteAsync(buffer, 0, bytesRead, cancellationToken);
@@ -1373,7 +1378,7 @@ namespace NetLock_RMM_Server.Relay
             {
                 if (!cancellationToken.IsCancellationRequested)
                 {
-                    Logging.Handler.Debug("RelayServer", "RelayStreamAsync", 
+                    Logging.Handler.Debug("RelayServer", "RelayStreamAsync",
                         $"{direction}: {ex.Message}");
                 }
             }

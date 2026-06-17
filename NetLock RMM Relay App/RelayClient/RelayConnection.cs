@@ -758,17 +758,18 @@ namespace NetLock_RMM_Relay_App.RelayClient
                     try
                     {
                         byte[] encryptedSessionKey = encryption.ExportEncryptedSessionKey();
-                        
-                        // Send as special packet: [Length:4][EncryptedSessionKey]
-                        // Agent recognizes the first packet as Session-Key
-                        byte[] lengthPrefix = BitConverter.GetBytes(encryptedSessionKey.Length);
-                        await remoteStream.WriteAsync(lengthPrefix, 0, 4, cancellationToken);
-                        await remoteStream.WriteAsync(encryptedSessionKey, 0, encryptedSessionKey.Length, cancellationToken);
+
+                        // Send as single write: [Length:4][EncryptedSessionKey]
+                        byte[] keyPacket = new byte[4 + encryptedSessionKey.Length];
+                        keyPacket[0] = (byte)encryptedSessionKey.Length;
+                        keyPacket[1] = (byte)(encryptedSessionKey.Length >> 8);
+                        keyPacket[2] = (byte)(encryptedSessionKey.Length >> 16);
+                        keyPacket[3] = (byte)(encryptedSessionKey.Length >> 24);
+                        Buffer.BlockCopy(encryptedSessionKey, 0, keyPacket, 4, encryptedSessionKey.Length);
+                        await remoteStream.WriteAsync(keyPacket, 0, keyPacket.Length, cancellationToken);
                         await remoteStream.FlushAsync(cancellationToken);
-                        
+
                         Console.WriteLine($"[RELAY APP E2EE] Session-Key sent to Agent ({encryptedSessionKey.Length} bytes, RSA-encrypted)");
-                        Logging.Info("RelayConnection", "RelayLocalToRemoteAsync",
-                            "Admin->Agent: Encrypted data sent (AES-256-GCM)");
                     }
                     catch (Exception ex)
                     {
@@ -790,26 +791,15 @@ namespace NetLock_RMM_Relay_App.RelayClient
                     {
                         try
                         {
-                            // Create exact copy of read data
-                            byte[] plaintext = new byte[bytesRead];
-                            Buffer.BlockCopy(buffer, 0, plaintext, 0, bytesRead);
-                            
-                            // Encrypt with optimized AES-256-GCM (Format: [Nonce:12][Tag:16][Ciphertext])
-                            byte[] ciphertext = encryption.Encrypt(plaintext);
-                            
-                            // Send with Length-Prefix (TCP needs this!): [Length:4][EncryptedData]
-                            byte[] lengthPrefix = BitConverter.GetBytes(ciphertext.Length);
-                            await remoteStream.WriteAsync(lengthPrefix, 0, 4, cancellationToken);
-                            await remoteStream.WriteAsync(ciphertext, 0, ciphertext.Length, cancellationToken);
+                            // Returns [length:4][nonce:12][tag:16][ciphertext:N] — one allocation, one TCP packet
+                            byte[] packet = encryption.EncryptWithLengthPrefix(buffer.AsSpan(0, bytesRead));
+                            await remoteStream.WriteAsync(packet, 0, packet.Length, cancellationToken);
                             await remoteStream.FlushAsync(cancellationToken);
-
-                            Logging.Info("RelayConnection", "RelayLocalToRemoteAsync",
-                                "Admin->Agent: Encrypted data sent (AES-256-GCM)");
                         }
                         catch (Exception ex)
                         {
                             Logging.Error("RelayConnection", "RelayLocalToRemoteAsync",
-                                $"ERROR Encryption failed: {ex.Message}\nStack: {ex.StackTrace}");
+                                $"Encryption failed: {ex.Message}");
                             throw;
                         }
                     }
